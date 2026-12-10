@@ -9,3 +9,4 @@ build/
 query_library.json
 .venv/
 .env
+.pytest_cache/

@@ -36,11 +36,15 @@ Built for SOC analysts, security engineers, cloud admins, and anyone working wit
 
 | Data Type | Operators |
 |---|---|
-| **string** | `==`, `!=`, `in`, `!in`, `contains`, `!contains`, `has`, `!has`, `startswith`, `endswith`, `matches regex` |
-| **int** | `==`, `!=`, `in`, `!in`, `>`, `<`, `>=`, `<=`, `between` |
-| **datetime** | `ago()`, `>`, `<`, `>=`, `<=`, `between` |
+| **string** | `==`, `!=`, `=~`, `!~`, `has`, `!has`, `has_any`, `has_all`, `contains`, `!contains`, `startswith`, `!startswith`, `endswith`, `!endswith`, `in`, `!in`, `in~`, `!in~`, `matches regex`, `ipv4_is_in_range`, `isempty`, `isnotempty` |
+| **int / long / real** | `==`, `!=`, `in`, `!in`, `>`, `<`, `>=`, `<=`, `between` |
+| **datetime** | `ago()`, `>`, `<`, `>=`, `<=`, `between` (values can be a span like `7d` or a date like `2026-01-15`) |
 | **bool** | `==`, `!=` |
-| **dynamic** | `contains`, `has`, `!has`, `array_length() >` |
+| **dynamic** | `has`, `!has`, `contains`, `array_length() >`, `isempty`, `isnotempty` |
+
+Tip: prefer `has` over `contains` where you can. `has` matches whole terms using the index and is much faster on large tables.
+
+Values are checked against the column type as you type. A value that would produce invalid KQL (text in a number column, a malformed date) is outlined in red, explained in a tooltip, and left out of the query until fixed.
 
 ## Installation
 
@@ -49,22 +53,26 @@ Built for SOC analysts, security engineers, cloud admins, and anyone working wit
 - Python 3.10 or higher
 - pip (Python package manager)
 
-### Option 1: Clone and Run (Recommended)
+### Option 1: Windows launcher (Recommended on Windows)
 
-```bash
+```bat
 git clone https://github.com/ChrisHuber1/KustoForge.git
 cd KustoForge
-pip install -r requirements.txt
-python main.py
+run.bat
 ```
 
-### Option 2: Install as Package
+`run.bat` creates a private `.venv` folder inside the repo on first run, installs PySide6 into it, and starts the app. After that, double-click `run.bat` to launch. Nothing is installed system-wide, and the environment stays put until you delete the folder.
+
+### Option 2: Clone and Run (any OS)
 
 ```bash
 git clone https://github.com/ChrisHuber1/KustoForge.git
 cd KustoForge
-pip install .
-kustoforge
+python -m venv .venv
+# Windows:  .venv\Scripts\activate
+# macOS/Linux:  source .venv/bin/activate
+pip install -r requirements.txt
+python main.py
 ```
 
 ### Option 3: Direct Download
@@ -123,10 +131,16 @@ AADSignInEventsBeta
 | where Timestamp > ago(7d)
 | where ErrorCode != 0
 | where ErrorCode !in (700082, 50140)
-| project AccountUpn, City, ConditionalAccessStatus, Country, ErrorCode, IPAddress, Timestamp
 | sort by Timestamp desc
 | take 100
+| project Timestamp, AccountUpn, ErrorCode, Country, City, IPAddress, ConditionalAccessStatus
 ```
+
+Notes on the output:
+
+- `sort` and `take` come before `project`, so you can sort by a column you are not displaying.
+- KQL has no week unit, so a time range of `2w` is written as `ago(14d)`.
+- Snapshot tables with no time column (Azure Resource Graph, `DeviceTvm*`) get no time filter.
 
 ## Project Structure
 
@@ -134,9 +148,12 @@ AADSignInEventsBeta
 KustoForge/
     main.py           # App entry point, dark theme, main window
     schemas.py         # 52 table definitions with columns and types
-    engine.py          # KQL query assembly (pure functions, no Qt)
+    engine.py          # KQL query assembly and value validation (pure functions, no Qt)
     ui_builder.py      # All GUI widgets, filter rows, query library
+    tests/             # pytest suite for the engine (python -m pytest)
+    run.bat            # Windows launcher (creates .venv on first run)
     requirements.txt   # Python dependencies
+    requirements-dev.txt # Adds pytest
     pyproject.toml     # Package metadata
     query_library.json # Created at runtime (not tracked in git)
 ```
@@ -161,6 +178,22 @@ Each table in `schemas.py` follows this pattern:
     }),
 },
 ```
+
+## Running the Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+On Windows with the `run.bat` environment:
+
+```bat
+.venv\Scripts\python -m pip install -r requirements-dev.txt
+.venv\Scripts\python -m pytest
+```
+
+The engine has no Qt dependency, so the tests also run with only `pytest` installed.
 
 ## License
 
