@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 from datetime import datetime
 
@@ -15,7 +16,10 @@ from PySide6.QtGui import (
 )
 
 from schemas import TABLE_CATEGORIES, TABLE_SCHEMAS
-from engine import build_query, get_operators_for_type
+from engine import (
+    build_query, get_operators_for_type, get_time_column, validate_filter,
+    NUMERIC_TYPES, VALUELESS_OPERATORS, LIST_OPERATORS,
+)
 
 LIBRARY_PATH = Path(__file__).parent / "query_library.json"
 
@@ -30,11 +34,15 @@ class KqlHighlighter(QSyntaxHighlighter):
         kw_fmt.setFontWeight(QFont.Bold)
         keywords = [
             r"\bwhere\b", r"\bproject\b", r"\bsort\s+by\b", r"\btake\b",
-            r"\bago\b", r"\bcontains\b", r"\b!contains\b", r"\bhas\b",
-            r"\b!has\b", r"\bstartswith\b", r"\bendswith\b", r"\bbetween\b",
-            r"\bmatches\s+regex\b", r"\barray_length\b", r"\bdatetime\b",
+            r"\btop\b", r"\bdistinct\b", r"\bmv-expand\b",
+            r"\bago\b", r"!?\bcontains(_cs)?\b", r"!?\bhas(_cs|_any|_all)?\b",
+            r"!?\bstartswith(_cs)?\b", r"!?\bendswith(_cs)?\b",
+            r"\bbetween\b", r"\bmatches\s+regex\b", r"\barray_length\b",
+            r"\bdatetime\b", r"\bisempty\b", r"\bisnotempty\b",
+            r"\bipv4_is_in_range\b", r"\bbin\b",
             r"\bextend\b", r"\bsummarize\b", r"\bcount\b", r"\bjoin\b",
-            r"\bon\b", r"\blet\b", r"\bin\b", r"\bnot\b", r"\band\b", r"\bor\b",
+            r"\bon\b", r"\bby\b", r"\blet\b", r"!?\bin\b~?", r"\bnot\b",
+            r"\band\b", r"\bor\b",
         ]
         for pattern in keywords:
             self._rules.append((pattern, kw_fmt))
@@ -50,7 +58,7 @@ class KqlHighlighter(QSyntaxHighlighter):
 
         num_fmt = QTextCharFormat()
         num_fmt.setForeground(QColor("#b5cea8"))
-        self._rules.append((r"\b\d+[mhdw]?\b", num_fmt))
+        self._rules.append((r"\b\d+(\.\d+)?(ms|[smhd])?\b", num_fmt))
 
         comment_fmt = QTextCharFormat()
         comment_fmt.setForeground(QColor("#6a9955"))
@@ -58,7 +66,6 @@ class KqlHighlighter(QSyntaxHighlighter):
         self._rules.append((r"//.*$", comment_fmt))
 
     def highlightBlock(self, text):
-        import re
         # Only treat line 0 as a bare table name when it actually is one
         # (a single identifier). Raw queries may start with //, let, or a pipe.
         if self.currentBlock().blockNumber() == 0 and re.match(r"^\w+$", text.strip()):
@@ -153,18 +160,41 @@ class FilterRow(QWidget):
 
     def _update_placeholder(self):
         op = self.op_combo.currentText()
-        if op in ("in", "!in"):
-            self.value_edit.setPlaceholderText("e.g. 700082, 50140")
-            return
         dtype = self.col_combo.currentData()
-        if dtype == "datetime":
-            self.value_edit.setPlaceholderText("e.g. 1h, 7d, 2026-01-15")
-        elif dtype == "int":
-            self.value_edit.setPlaceholderText("e.g. 443, 10..100")
-        elif dtype == "dynamic":
-            self.value_edit.setPlaceholderText("e.g. value or 0 for array_length")
+        self.value_edit.setEnabled(op not in VALUELESS_OPERATORS)
+        if op in VALUELESS_OPERATORS:
+            text = "(no value needed)"
+        elif op == "between":
+            text = "e.g. 7d..1d" if dtype == "datetime" else "e.g. 10..100"
+        elif op in LIST_OPERATORS:
+            text = ("e.g. 700082, 50140" if dtype in NUMERIC_TYPES
+                    else "e.g. powershell.exe, pwsh.exe")
+        elif op == "ipv4_is_in_range":
+            text = "e.g. 10.0.0.0/8"
+        elif op == "matches regex":
+            text = r"e.g. \d{3}-\d{4}  (typed as-is, no escaping)"
+        elif dtype == "datetime":
+            text = "e.g. 12h, 7d, 2026-01-15"
+        elif dtype in NUMERIC_TYPES:
+            text = "e.g. 443"
+        elif op == "array_length() >":
+            text = "e.g. 0"
         else:
-            self.value_edit.setPlaceholderText("Value...")
+            text = "Value..."
+        self.value_edit.setPlaceholderText(text)
+
+    def refresh_validation(self):
+        """Outline the value box in red when the value is not valid KQL."""
+        state = self.get_state()
+        error = validate_filter(
+            state["column"], state["operator"], state["value"], state["dtype"])
+        if error:
+            self.value_edit.setStyleSheet("border: 1px solid #f14c4c;")
+            self.value_edit.setToolTip(error)
+        else:
+            self.value_edit.setStyleSheet("")
+            self.value_edit.setToolTip("")
+        return error
 
     def _emit_changed(self):
         self.changed.emit()
@@ -308,7 +338,20 @@ class QueryBuilderWidget(QWidget):
         self.time_value.valueChanged.connect(self._refresh_preview)
         self.time_unit.currentIndexChanged.connect(self._refresh_preview)
 
+        self._time_grp = grp
         self._left_layout.addWidget(grp)
+        self._update_time_range_enabled()
+
+    def _update_time_range_enabled(self):
+        if not hasattr(self, "_time_grp"):
+            return
+        has_time = get_time_column(self.table_combo.currentText()) is not None
+        self._time_grp.setEnabled(has_time)
+        self._time_grp.setToolTip(
+            "" if has_time else
+            "This table is a current-state snapshot with no time column, "
+            "so no time filter is added."
+        )
 
     def _build_filters(self):
         grp = QGroupBox("Filters")
@@ -462,13 +505,6 @@ class QueryBuilderWidget(QWidget):
         QShortcut(QKeySequence("Ctrl+S"), self, self._save_query)
         QShortcut(QKeySequence("Ctrl+N"), self, self._clear_form)
 
-    def _get_time_column(self, table):
-        cols = TABLE_SCHEMAS.get(table, {}).get("columns", {})
-        for candidate in ("Timestamp", "TimeGenerated", "timestamp"):
-            if candidate in cols:
-                return candidate
-        return "Timestamp"
-
     def _get_current_columns(self):
         table = self.table_combo.currentText()
         schema = TABLE_SCHEMAS.get(table)
@@ -500,7 +536,7 @@ class QueryBuilderWidget(QWidget):
 
         self.project_list.blockSignals(True)
         self.project_list.clear()
-        for name in sorted(cols.keys()):
+        for name in cols.keys():  # schema order, so the time column leads
             item = QListWidgetItem(name)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Unchecked)
@@ -512,11 +548,13 @@ class QueryBuilderWidget(QWidget):
         self.sort_combo.addItem("(none)")
         for name in sorted(cols.keys()):
             self.sort_combo.addItem(name)
-        ts_col = self._get_time_column(table)
-        ts_idx = self.sort_combo.findText(ts_col)
+        ts_col = get_time_column(table)
+        ts_idx = self.sort_combo.findText(ts_col) if ts_col else -1
         if ts_idx >= 0:
             self.sort_combo.setCurrentIndex(ts_idx)
         self.sort_combo.blockSignals(False)
+
+        self._update_time_range_enabled()
 
         self._refresh_preview()
         self.status_message.emit(f"Table: {table} ({len(cols)} columns)")
@@ -528,7 +566,6 @@ class QueryBuilderWidget(QWidget):
         row.remove_requested.connect(self._remove_filter_row)
         self._filter_rows.append(row)
         self._filters_container.addWidget(row)
-        self._update_remove_buttons()
         self._refresh_preview()
 
     def _remove_filter_row(self, row):
@@ -538,9 +575,6 @@ class QueryBuilderWidget(QWidget):
         self._filters_container.removeWidget(row)
         row.deleteLater()
         self._refresh_preview()
-
-    def _update_remove_buttons(self):
-        pass
 
     def _toggle_raw_mode(self, _state=None):
         enabled = self.raw_mode_check.isChecked()
@@ -584,6 +618,9 @@ class QueryBuilderWidget(QWidget):
             time_range = f"{self.time_value.value()}{self.time_unit.currentText()}"
 
         filters = [r.get_state() for r in self._filter_rows]
+        errors = [e for e in (r.refresh_validation() for r in self._filter_rows) if e]
+        if errors:
+            self.status_message.emit(f"Filter left out of the query: {errors[0]}")
 
         project_cols = []
         for i in range(self.project_list.count()):
@@ -640,14 +677,13 @@ class QueryBuilderWidget(QWidget):
         for i in range(self.project_list.count()):
             self.project_list.item(i).setCheckState(Qt.Unchecked)
 
-        ts_col = self._get_time_column(self.table_combo.currentText())
-        ts_idx = self.sort_combo.findText(ts_col)
+        ts_col = get_time_column(self.table_combo.currentText())
+        ts_idx = self.sort_combo.findText(ts_col) if ts_col else 0
         if ts_idx >= 0:
             self.sort_combo.setCurrentIndex(ts_idx)
         self.sort_dir_combo.setCurrentIndex(0)
         self.limit_spin.setValue(100)
 
-        self._update_remove_buttons()
         self._refresh_preview()
         self.status_message.emit("Form cleared")
 
@@ -719,7 +755,6 @@ class QueryBuilderWidget(QWidget):
 
         self.limit_spin.setValue(state.get("limit", 100))
 
-        self._update_remove_buttons()
         self._refresh_preview()
 
     def _load_library(self):
